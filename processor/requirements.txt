@@ -1,0 +1,6 @@
+fastapi
+instructor
+openai
+pydantic
+uvicorn
+
