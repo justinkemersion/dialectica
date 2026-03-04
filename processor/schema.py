@@ -33,6 +33,10 @@ class Node(BaseModel):
         ...,
         description="One-sentence summary of this node in the context of the Republic.",
     )
+    work: Optional[str] = Field(
+        default=None,
+        description="Optional namespace for this node (e.g. 'plato/republic').",
+    )
 
 
 class Edge(BaseModel):
@@ -71,6 +75,10 @@ class Passage(BaseModel):
         ...,
         description="Stable identifier for this passage (e.g. 'book_01_p001').",
     )
+    work: str = Field(
+        default="plato/republic",
+        description="Namespace for this passage (e.g. 'plato/republic').",
+    )
     book: int = Field(
         ...,
         description="Book number within the Republic (1-10).",
@@ -107,7 +115,7 @@ class Graph(BaseModel):
     """
 
     schema_version: str = Field(
-        "1.0.0",
+        "1.1.0",
         description="Version of the graph schema to keep ETL and consumers in sync.",
     )
     nodes: List[Node] = Field(

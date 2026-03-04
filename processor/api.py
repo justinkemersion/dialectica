@@ -87,7 +87,10 @@ app = FastAPI(title="Dialectica API", version="0.1.0")
 
 
 @app.get("/graph/overview", response_model=GraphOverviewResponse)
-def graph_overview(limit_nodes: int = Query(500, ge=1, le=5000)):
+def graph_overview(
+    limit_nodes: int = Query(500, ge=1, le=5000),
+    work: Optional[str] = Query(None, description="Filter by work namespace (e.g. plato/republic)."),
+):
     """
     Return a light-weight overview of the graph for initial visualization.
     """
@@ -97,35 +100,69 @@ def graph_overview(limit_nodes: int = Query(500, ge=1, le=5000)):
         graph = _load_graph_json()
         if graph is None:
             raise HTTPException(status_code=500, detail="No graph data available.")
-        nodes = [
-            NodeOverview(id=n.id, label=n.label, type=n.type)
-            for n in graph.nodes[:limit_nodes]
-        ]
-        edges = [
-            EdgeOverview(source=e.source, target=e.target, relationship=e.relationship)
-            for e in graph.edges
-        ]
+        if work:
+            matching = [
+                n for n in graph.nodes
+                if getattr(n, "work", None) is None or getattr(n, "work") == work
+            ]
+            nodes = [
+                NodeOverview(id=n.id, label=n.label, type=n.type)
+                for n in matching[:limit_nodes]
+            ]
+            node_ids = {n.id for n in nodes}
+            edges = [
+                EdgeOverview(source=e.source, target=e.target, relationship=e.relationship)
+                for e in graph.edges
+                if e.source in node_ids and e.target in node_ids
+            ]
+        else:
+            nodes = [
+                NodeOverview(id=n.id, label=n.label, type=n.type)
+                for n in graph.nodes[:limit_nodes]
+            ]
+            edges = [
+                EdgeOverview(source=e.source, target=e.target, relationship=e.relationship)
+                for e in graph.edges
+            ]
         return GraphOverviewResponse(nodes=nodes, edges=edges)
 
     with conn:
         cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT id, label, type
-            FROM nodes
-            ORDER BY id
-            LIMIT ?;
-            """,
-            (limit_nodes,),
-        )
+        if work:
+            cur.execute(
+                """
+                SELECT id, label, type FROM nodes
+                WHERE work IS NULL OR work = ?
+                ORDER BY id LIMIT ?;
+                """,
+                (work, limit_nodes),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT id, label, type FROM nodes
+                ORDER BY id LIMIT ?;
+                """,
+                (limit_nodes,),
+            )
         node_rows = cur.fetchall()
+        node_ids = {row["id"] for row in node_rows}
 
-        cur.execute(
-            """
-            SELECT source, target, relationship
-            FROM edges;
-            """
-        )
+        if node_ids and work:
+            placeholders = ",".join("?" for _ in node_ids)
+            cur.execute(
+                f"""
+                SELECT source, target, relationship FROM edges
+                WHERE source IN ({placeholders}) AND target IN ({placeholders});
+                """,
+                tuple(node_ids) * 2,
+            )
+        else:
+            cur.execute(
+                """
+                SELECT source, target, relationship FROM edges;
+                """
+            )
         edge_rows = cur.fetchall()
 
     nodes = [
@@ -144,7 +181,11 @@ def graph_overview(limit_nodes: int = Query(500, ge=1, le=5000)):
 
 
 @app.get("/nodes/{node_id}", response_model=NodeDetailResponse)
-def node_detail(node_id: str, max_passages: int = Query(5, ge=1, le=50)):
+def node_detail(
+    node_id: str,
+    max_passages: int = Query(5, ge=1, le=50),
+    work: Optional[str] = Query(None, description="Filter by work namespace."),
+):
     """
     Return full details for a single node, including related edges and key passages.
     """
@@ -166,6 +207,8 @@ def node_detail(node_id: str, max_passages: int = Query(5, ge=1, le=50)):
         # naive selection of first N passages mentioning this node
         snippets: List[PassageSnippet] = []
         for p in graph.passages:
+            if work and getattr(p, "work", "plato/republic") != work:
+                continue
             if node_id in p.node_ids:
                 snippets.append(
                     PassageSnippet(
@@ -208,17 +251,30 @@ def node_detail(node_id: str, max_passages: int = Query(5, ge=1, le=50)):
         )
         edge_rows = cur.fetchall()
 
-        cur.execute(
-            """
-            SELECT p.id, p.book, p.chapter, p.text
-            FROM passages p
-            JOIN passage_nodes pn ON pn.passage_id = p.id
-            WHERE pn.node_id = ?
-            ORDER BY p.book, p.chapter
-            LIMIT ?;
-            """,
-            (node_id, max_passages),
-        )
+        if work:
+            cur.execute(
+                """
+                SELECT p.id, p.book, p.chapter, p.text
+                FROM passages p
+                JOIN passage_nodes pn ON pn.passage_id = p.id
+                WHERE pn.node_id = ? AND (p.work = ? OR p.work IS NULL)
+                ORDER BY p.book, p.chapter
+                LIMIT ?;
+                """,
+                (node_id, work, max_passages),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT p.id, p.book, p.chapter, p.text
+                FROM passages p
+                JOIN passage_nodes pn ON pn.passage_id = p.id
+                WHERE pn.node_id = ?
+                ORDER BY p.book, p.chapter
+                LIMIT ?;
+                """,
+                (node_id, max_passages),
+            )
         passage_rows = cur.fetchall()
 
     node = NodeOverview(
@@ -256,6 +312,7 @@ def search(
     q: str = Query(..., min_length=1),
     type: Optional[NodeType] = Query(None, alias="typeFilter"),
     limit: int = Query(25, ge=1, le=100),
+    work: Optional[str] = Query(None, description="Filter by work namespace."),
 ):
     """
     Lightweight search over node labels and descriptions.
@@ -269,6 +326,8 @@ def search(
         q_lower = q.lower()
         results: List[SearchResult] = []
         for n in graph.nodes:
+            if work is not None and getattr(n, "work", None) not in (None, work):
+                continue
             if type is not None and n.type != type:
                 continue
             haystack = f"{n.label} {n.description}".lower()
@@ -296,6 +355,9 @@ def search(
         if type is not None:
             base_query += " AND type = ?"
             params.append(type.value)
+        if work is not None:
+            base_query += " AND (work IS NULL OR work = ?)"
+            params.append(work)
         base_query += " ORDER BY label LIMIT ?"
         params.append(limit)
 
@@ -318,6 +380,7 @@ def search(
 def subgraph(
     center: str = Query(..., description="Center node ID"),
     radius: int = Query(1, ge=1, le=3),
+    work: Optional[str] = Query(None, description="Filter by work namespace."),
 ):
     """
     Return a small neighborhood around a center node.
@@ -331,6 +394,16 @@ def subgraph(
         node_map = {n.id: n for n in graph.nodes}
         if center not in node_map:
             raise HTTPException(status_code=404, detail="Center node not found.")
+        if work is not None:
+            c = node_map[center]
+            if getattr(c, "work", None) not in (None, work):
+                raise HTTPException(status_code=404, detail="Center node not found in this work.")
+
+        def node_in_work(nid: str) -> bool:
+            if work is None:
+                return True
+            n = node_map.get(nid)
+            return n is not None and getattr(n, "work", None) in (None, work)
 
         current_layer = {center}
         visited = {center}
@@ -340,6 +413,8 @@ def subgraph(
             next_layer: set[str] = set()
             for e in graph.edges:
                 if e.source in current_layer or e.target in current_layer:
+                    if not node_in_work(e.source) or not node_in_work(e.target):
+                        continue
                     edges.append(
                         EdgeOverview(
                             source=e.source,
@@ -348,7 +423,7 @@ def subgraph(
                         )
                     )
                     for nid in (e.source, e.target):
-                        if nid not in visited:
+                        if nid not in visited and node_in_work(nid):
                             next_layer.add(nid)
                             visited.add(nid)
             current_layer = next_layer
@@ -362,10 +437,16 @@ def subgraph(
 
     with conn:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT id, label, type FROM nodes WHERE id = ?;",
-            (center,),
-        )
+        if work is not None:
+            cur.execute(
+                "SELECT id, label, type FROM nodes WHERE id = ? AND (work IS NULL OR work = ?);",
+                (center, work),
+            )
+        else:
+            cur.execute(
+                "SELECT id, label, type FROM nodes WHERE id = ?;",
+                (center,),
+            )
         row = cur.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Center node not found.")
@@ -397,15 +478,25 @@ def subgraph(
             frontier = next_frontier
 
         placeholders = ",".join("?" for _ in visited)
-        cur.execute(
-            f"""
-            SELECT id, label, type
-            FROM nodes
-            WHERE id IN ({placeholders});
-            """,
-            tuple(visited),
-        )
+        if work is not None:
+            cur.execute(
+                f"""
+                SELECT id, label, type FROM nodes
+                WHERE id IN ({placeholders}) AND (work IS NULL OR work = ?);
+                """,
+                tuple(visited) + (work,),
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT id, label, type FROM nodes WHERE id IN ({placeholders});
+                """,
+                tuple(visited),
+            )
         node_rows = cur.fetchall()
+        allowed_ids = {r["id"] for r in node_rows}
+        if work is not None:
+            edges = [(s, t, r) for s, t, r in edges if s in allowed_ids and t in allowed_ids]
 
     nodes = [
         NodeOverview(

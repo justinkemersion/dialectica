@@ -173,15 +173,17 @@ def _build_system_prompt() -> str:
 def extract_chunk(
     chunk: TextChunk,
     model: Optional[str] = None,
+    work: str = "plato/republic",
 ) -> ChunkExtraction:
     """
     Run a single LLM call via instructor to extract nodes, edges, and passages from a chunk.
+    Passages and nodes are tagged with work; passage IDs are prefixed with work to avoid collisions.
     """
 
     client = _get_client()
     model_name = model or os.getenv("DIALECTICA_MODEL", "gpt-4.1-mini")
 
-    # Build a lightweight passage template ID prefix for this chunk
+    work_prefix = work.replace("/", "_") + "_"
     passage_prefix = f"book_{chunk.book:02d}_{chunk.chapter}_"
 
     # Use ChunkExtractionRaw so we can tolerate malformed edges (e.g. node objects in edges array).
@@ -218,7 +220,29 @@ def extract_chunk(
 
     # Convert sanitized raw edges to Edge models.
     edges = [Edge(**e) for e in raw.edges]
-    return ChunkExtraction(nodes=raw.nodes, edges=edges, passages=raw.passages)
+
+    # Tag passages with work and prefix IDs for cross-work uniqueness.
+    passages: List[Passage] = []
+    for p in raw.passages:
+        passage_id = p.id if p.id.startswith(work_prefix) else f"{work_prefix}{p.id}"
+        passages.append(
+            Passage(
+                id=passage_id,
+                work=work,
+                book=p.book,
+                chapter=p.chapter,
+                start_offset=p.start_offset,
+                end_offset=p.end_offset,
+                text=p.text,
+                node_ids=p.node_ids,
+                edge_ids=p.edge_ids,
+            )
+        )
+
+    # Tag nodes with work.
+    nodes = [Node(work=work, **n.model_dump(exclude={"work"})) for n in raw.nodes]
+
+    return ChunkExtraction(nodes=nodes, edges=edges, passages=passages)
 
 
 def merge_extractions(extractions: Iterable[ChunkExtraction]) -> Graph:
@@ -226,10 +250,27 @@ def merge_extractions(extractions: Iterable[ChunkExtraction]) -> Graph:
     Merge multiple chunk-level extractions into a single Graph,
     performing simple de-duplication of nodes and edges by ID.
     """
+    return merge_graph_with_extractions(None, list(extractions))
 
-    node_by_id: dict[str, Node] = {}
-    edge_by_key: dict[tuple[str, str, str], Edge] = {}
-    passages: List[Passage] = []
+
+def merge_graph_with_extractions(
+    existing: Graph | None,
+    extractions: List[ChunkExtraction],
+) -> Graph:
+    """
+    Merge new extractions into an existing graph (or build from scratch if existing is None).
+    Uses the same dedup rules as merge_extractions: nodes by id, edges by (source, target, relationship).
+    """
+    if existing is None:
+        node_by_id: dict[str, Node] = {}
+        edge_by_key: dict[tuple[str, str, str], Edge] = {}
+        passages: List[Passage] = []
+    else:
+        node_by_id = {n.id: n for n in existing.nodes}
+        edge_by_key = {
+            (e.source, e.target, e.relationship.strip()): e for e in existing.edges
+        }
+        passages = list(existing.passages)
 
     for ext in extractions:
         for node in ext.nodes:
@@ -242,6 +283,7 @@ def merge_extractions(extractions: Iterable[ChunkExtraction]) -> Graph:
         passages.extend(ext.passages)
 
     return Graph(
+        schema_version=existing.schema_version if existing else "1.1.0",
         nodes=list(node_by_id.values()),
         edges=list(edge_by_key.values()),
         passages=passages,

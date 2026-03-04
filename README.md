@@ -7,30 +7,39 @@ It extracts concepts, persons, locations, and argumentative relations from the t
 and visualizes them as an explorable network: you can click on a node, see how it
 connects to others, and jump into supporting passages.
 
-The project is designed for a **solo scholar** running locally, but the data model,
-API, and frontend are structured so they can later grow into a multi-user,
-enterprise-grade tool.
+The project supports **incremental ETL** (add books or new works without re-processing
+everything) and a **work namespace** (`plato/republic`, `plato/symposium`, etc.) so
+multiple texts can live in one graph. It is designed for a **solo scholar** running
+locally, with a data model and API that can grow into multi-user or multi-work deployments.
+
+## Process at a glance
+
+| Step | What you do | Result |
+|------|-------------|--------|
+| **1. Full ETL** | `python -m processor.main --verbose` | Process all books in `data/works/plato/republic/`, write `graph_data.json` and SQLite. |
+| **2. Incremental (add books)** | `python -m processor.main --incremental --books 3 4 --verbose` | Load existing graph, process only Book 3 & 4, merge and save. |
+| **3. Add another work** | `python -m processor.main --incremental --data-dir data/works/plato/symposium --work plato/symposium` | Load existing graph, process only that directory, merge and save. |
+| **4. API + UI** | Start API (port 8000) and visualizer (port 3000); use “Work” dropdown to filter by `plato/republic` (or “All works”). | Explore the graph and filter by work. |
+
+Details for each step are in **Getting started** and **ETL process** below.
 
 ## High-level architecture
 
-- **Source text**: Markdown chapters in `data/republic_chapters/Book_XX.md`.
+- **Source text**: Markdown chapters under `data/works/<author>/<work>/Book_XX.md` (e.g. `data/works/plato/republic/Book_01.md`). Legacy path `data/republic_chapters/` is still supported if you pass `--data-dir` explicitly.
 - **Processor (Python)** – `processor/`
   - Chunks the text and calls an LLM (via `instructor`) to extract:
-    - `Node`s (Concept / Person / Location)
+    - `Node`s (Concept / Person / Location), optionally tagged with `work`
     - `Edge`s between nodes (e.g. “argues against”, “defines”)
-    - Supporting `Passage`s from the text
-  - Merges chunk-level results into a single `Graph`.
+    - Supporting `Passage`s from the text, each tagged with `work`
+  - Merges chunk-level results into a single `Graph`; supports **incremental** merge into an existing graph.
   - Writes `visualizer/public/graph_data.json`.
-  - Optionally indexes the graph into a local **SQLite** database.
+  - Optionally indexes the graph into a local **SQLite** database (with `work` on nodes and passages).
 - **API (FastAPI)** – `processor/api.py`
-  - Serves JSON endpoints for:
-    - graph overview (`/graph/overview`)
-    - node detail (`/nodes/{id}`)
-    - search (`/search`)
-    - local subgraphs (`/graph/subgraph`)
+  - Serves JSON endpoints for graph overview, node detail, search, and subgraph.
+  - All relevant endpoints accept an optional `?work=plato/republic` (or other namespace) to filter by work.
   - Reads primarily from SQLite, with a fallback to `graph_data.json`.
 - **Visualizer (Next.js)** – `visualizer/`
-  - Next.js (App Router) + React + Tailwind CSS.
+  - Next.js (App Router) + React + Tailwind CSS; **Work** dropdown to filter by work.
   - Uses `react-force-graph-2d` for the network view.
   - Loads an initial graph and enriches interactions via the API when available.
 
@@ -39,18 +48,20 @@ For the canonical schema and intended directory layout, see `dialectica_spec.md`
 ## Repository layout
 
 - `dialectica_spec.md` – project spec (schema, stack, and structure).
-- `data/republic_chapters/` – Markdown of the ten books of the *Republic*.
+- `data/`
+  - `works/plato/republic/` – canonical location for *Republic* markdown (`Book_01.md` … `Book_10.md`).
+  - `republic_chapters/` – legacy location; use `--data-dir data/republic_chapters` if needed.
 - `processor/`
-  - `schema.py` – Pydantic models: `Node`, `Edge`, `Passage`, `Graph`.
-  - `extractor.py` – text chunking, LLM calls, and merging helpers.
-  - `main.py` – ETL orchestrator; produces `graph_data.json` and optionally SQLite.
-  - `storage.py` – SQLite schema and upsert helpers.
-  - `api.py` – FastAPI app exposing the graph/search API.
+  - `schema.py` – Pydantic models: `Node`, `Edge`, `Passage`, `Graph` (with optional `work` on nodes, `work` on passages).
+  - `extractor.py` – text chunking, LLM calls, merge helpers, and `merge_graph_with_extractions` for incremental runs.
+  - `main.py` – ETL orchestrator; `--incremental`, `--books`, `--work`, `--data-dir`; produces `graph_data.json` and optionally SQLite.
+  - `storage.py` – SQLite schema (including `work` on nodes/passages) and upsert helpers.
+  - `api.py` – FastAPI app; graph/search/subgraph endpoints with optional `work` filter.
   - `requirements.txt` – Python dependencies.
   - `tests_etl_smoke.py` – simple ETL smoke test.
 - `visualizer/`
   - `public/graph_data.json` – graph data consumed by the frontend.
-  - `src/app/page.tsx` – main page (graph + sidebar layout).
+  - `src/app/page.tsx` – main page with Work filter, graph + sidebar layout.
   - `src/app/layout.tsx`, `src/app/globals.css` – app shell and global styles.
   - `src/components/SocraticGraph.tsx` – force-directed graph visualizer.
   - `src/components/Sidebar.tsx` – search, filters, and node detail pane.
@@ -96,13 +107,35 @@ python -m processor.main --verbose
 
 This will:
 
-- Read `data/republic_chapters/Book_*.md`.
+- Read `data/works/plato/republic/Book_*.md` (default data directory).
+- Tag all passages and nodes with the work namespace `plato/republic`.
 - Generate `visualizer/public/graph_data.json`.
 - Create and populate `processor/dialectica.db` (SQLite) by default.
 
-You can disable SQLite if desired:
+**ETL process options:**
+
+| Option | Purpose |
+|--------|--------|
+| `--data-dir PATH` | Directory containing `Book_*.md` (default: `data/works/plato/republic`). |
+| `--work NAME` | Work namespace, e.g. `plato/republic` (default: `plato/republic`). |
+| `--incremental` | Load existing graph from `--output-json`, run extraction on the selected books/dir, merge results, then save. Use to add books or a new work without re-processing everything. |
+| `--books N [N ...]` | Process only these book numbers (e.g. `--books 1 2 3`). Ignored if not provided. |
+| `--output-json PATH` | Where to write the graph JSON (default: `visualizer/public/graph_data.json`). |
+| `--no-sqlite` | Skip SQLite; only write the JSON file. |
+
+**Examples:**
 
 ```bash
+# Full run (all books in default data dir)
+python -m processor.main --verbose
+
+# Incremental: add only Book 3 and 4 to an existing graph
+python -m processor.main --incremental --books 3 4 --verbose
+
+# Incremental: add a second work (e.g. Symposium) — put its files in data/works/plato/symposium/
+python -m processor.main --incremental --data-dir data/works/plato/symposium --work plato/symposium --verbose
+
+# JSON only, no SQLite
 python -m processor.main --no-sqlite
 ```
 
@@ -115,7 +148,7 @@ cd processor
 uvicorn processor.api:app --reload --port 8000
 ```
 
-Key endpoints:
+Key endpoints (all support optional `?work=plato/republic` to filter by work):
 
 - `GET /graph/overview`
 - `GET /nodes/{id}`
@@ -144,12 +177,13 @@ the graph.
 
 ## Typical workflow
 
-1. Update or replace the Markdown in `data/republic_chapters/`.
-2. Re-run the ETL:
-   - `python -m processor.main --verbose`
-3. Optionally re-start the API (if schema or DB changed).
-4. Refresh the Next.js app:
-   - the graph view and sidebar will reflect the new `graph_data.json` and API responses.
+1. **Edit source text** in `data/works/plato/republic/` (or your `--data-dir`).
+2. **Run the ETL**:
+   - Full: `python -m processor.main --verbose`
+   - Incremental (only some books): `python -m processor.main --incremental --books 3 4 --verbose`
+   - Add another work: `python -m processor.main --incremental --data-dir data/works/plato/symposium --work plato/symposium --verbose`
+3. **Restart the API** if the schema or DB changed.
+4. **Refresh the Next.js app**; use the **Work** dropdown to filter by work (e.g. “Plato: Republic” or “All works”).
 
 ## Notes and future directions
 

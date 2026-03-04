@@ -29,7 +29,8 @@ def init_db(db_path: str | Path) -> None:
                 id TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
                 type TEXT NOT NULL,
-                description TEXT NOT NULL
+                description TEXT NOT NULL,
+                work TEXT
             );
 
             CREATE TABLE IF NOT EXISTS edges (
@@ -44,6 +45,7 @@ def init_db(db_path: str | Path) -> None:
 
             CREATE TABLE IF NOT EXISTS passages (
                 id TEXT PRIMARY KEY,
+                work TEXT NOT NULL DEFAULT 'plato/republic',
                 book INTEGER NOT NULL,
                 chapter TEXT,
                 start_offset INTEGER NOT NULL,
@@ -81,9 +83,22 @@ def init_db(db_path: str | Path) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type);
             CREATE INDEX IF NOT EXISTS idx_nodes_label ON nodes(label);
+            CREATE INDEX IF NOT EXISTS idx_nodes_work ON nodes(work);
+            CREATE INDEX IF NOT EXISTS idx_passages_work ON passages(work);
             CREATE INDEX IF NOT EXISTS idx_passages_book_chapter ON passages(book, chapter);
             """
         )
+        # Migration: add work column to existing tables that don't have it
+        for alter_sql in (
+            "ALTER TABLE nodes ADD COLUMN work TEXT;",
+            "ALTER TABLE passages ADD COLUMN work TEXT DEFAULT 'plato/republic';",
+        ):
+            try:
+                cur.execute(alter_sql)
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    raise
+        cur.execute("UPDATE passages SET work = 'plato/republic' WHERE work IS NULL;")
 
 
 def _edge_id(edge: Edge) -> str:
@@ -106,11 +121,14 @@ def upsert_graph(graph: Graph, db_path: str | Path) -> None:
     with _connect(path) as conn:
         cur = conn.cursor()
 
-        node_rows = [(n.id, n.label, n.type.value, n.description) for n in graph.nodes]
+        node_rows = [
+            (n.id, n.label, n.type.value, n.description, getattr(n, "work", None))
+            for n in graph.nodes
+        ]
         cur.executemany(
             """
-            INSERT OR REPLACE INTO nodes (id, label, type, description)
-            VALUES (?, ?, ?, ?);
+            INSERT OR REPLACE INTO nodes (id, label, type, description, work)
+            VALUES (?, ?, ?, ?, ?);
             """,
             node_rows,
         )
@@ -128,13 +146,13 @@ def upsert_graph(graph: Graph, db_path: str | Path) -> None:
         )
 
         passage_rows = [
-            (p.id, p.book, p.chapter, p.start_offset, p.end_offset, p.text)
+            (p.id, getattr(p, "work", "plato/republic"), p.book, p.chapter, p.start_offset, p.end_offset, p.text)
             for p in graph.passages
         ]
         cur.executemany(
             """
-            INSERT OR REPLACE INTO passages (id, book, chapter, start_offset, end_offset, text)
-            VALUES (?, ?, ?, ?, ?, ?);
+            INSERT OR REPLACE INTO passages (id, work, book, chapter, start_offset, end_offset, text)
+            VALUES (?, ?, ?, ?, ?, ?, ?);
             """,
             passage_rows,
         )
