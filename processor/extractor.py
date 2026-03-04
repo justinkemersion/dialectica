@@ -3,11 +3,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Any, Iterable, List, Optional
 
 import instructor
 from openai import OpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .schema import Edge, Graph, Node, Passage, NodeType
 
@@ -34,6 +34,60 @@ class ChunkExtraction(BaseModel):
     nodes: List[Node] = Field(default_factory=list)
     edges: List[Edge] = Field(default_factory=list)
     passages: List[Passage] = Field(default_factory=list)
+
+
+class ChunkExtractionRaw(BaseModel):
+    """
+    Same as ChunkExtraction but edges are raw dicts so we can tolerate
+    LLM mistakes (e.g. putting a node object in the edges array).
+    """
+
+    nodes: List[Node] = Field(default_factory=list)
+    edges: List[Any] = Field(default_factory=list)
+    passages: List[Passage] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def sanitize_edges(self) -> "ChunkExtractionRaw":
+        valid_edges: List[dict[str, Any]] = []
+        extra_nodes: List[Node] = []
+        for item in self.edges:
+            if not isinstance(item, dict):
+                continue
+            if all(k in item for k in ("source", "target", "relationship", "context")):
+                valid_edges.append(
+                    {
+                        "source": item["source"],
+                        "target": item["target"],
+                        "relationship": item["relationship"],
+                        "context": item["context"],
+                    }
+                )
+            elif all(k in item for k in ("label", "type", "description")):
+                try:
+                    nid = item.get("id") or item.get("source") or (
+                        str(item.get("label", "")).lower().replace(" ", "_")
+                    )
+                    node_type = item["type"]
+                    if isinstance(node_type, str):
+                        node_type = NodeType(node_type)
+                    extra_nodes.append(
+                        Node(
+                            id=nid,
+                            label=str(item["label"]),
+                            type=node_type,
+                            description=str(item["description"]),
+                        )
+                    )
+                except Exception:
+                    pass
+        node_by_id = {n.id: n for n in self.nodes}
+        for n in extra_nodes:
+            if n.id not in node_by_id:
+                node_by_id[n.id] = n
+        # Mutate in-place so this works both for __init__ and validate_json.
+        self.nodes = list(node_by_id.values())
+        self.edges = valid_edges
+        return self
 
 
 def _get_client() -> OpenAI:
@@ -130,10 +184,10 @@ def extract_chunk(
     # Build a lightweight passage template ID prefix for this chunk
     passage_prefix = f"book_{chunk.book:02d}_{chunk.chapter}_"
 
-    # Delegate the schema and post-processing of passage IDs to the LLM.
-    extraction: ChunkExtraction = client.chat.completions.create(  # type: ignore[assignment]
+    # Use ChunkExtractionRaw so we can tolerate malformed edges (e.g. node objects in edges array).
+    raw: ChunkExtractionRaw = client.chat.completions.create(  # type: ignore[assignment]
         model=model_name,
-        response_model=ChunkExtraction,
+        response_model=ChunkExtractionRaw,
         messages=[
             {
                 "role": "system",
@@ -145,6 +199,8 @@ def extract_chunk(
                     "You will read a passage from Plato's 'Republic' and extract:\n"
                     "1. Nodes (Concept, Person, Location) with a one-sentence description.\n"
                     "2. Edges between nodes, each with a short relationship phrase and brief context.\n"
+                    "   Each edge must have exactly: source, target, relationship, context. "
+                    "Do not put node objects in the edges array—only edge objects.\n"
                     "3. Supporting passages that ground the most important nodes/edges.\n\n"
                     "Guidelines:\n"
                     f"- Treat this text as coming from Book {chunk.book}, chapter '{chunk.chapter}'.\n"
@@ -160,7 +216,9 @@ def extract_chunk(
         ],
     )
 
-    return extraction
+    # Convert sanitized raw edges to Edge models.
+    edges = [Edge(**e) for e in raw.edges]
+    return ChunkExtraction(nodes=raw.nodes, edges=edges, passages=raw.passages)
 
 
 def merge_extractions(extractions: Iterable[ChunkExtraction]) -> Graph:
